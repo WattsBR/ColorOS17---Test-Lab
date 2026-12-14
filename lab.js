@@ -71,8 +71,27 @@ function openDB(){
  })
 }
 // A revisão e os dados são conferidos dentro da mesma transação.
-async function commit(next){
- validate(next)
+// O estado anterior à rc.2 pertence à homologação da PWA.
+let archive
+const phaseNames={F4:'F4 · Experimentos da PWA',F5:'F5 · Homologação oficial'}
+function migrate(old){
+ validate(old)
+ return {active:'F4',F4:old,F5:{builds:[reference],runs:[],issues:[],legacy:'',light:old.light}}
+}
+function checkArchive(data){
+ valid(['F4','F5'].includes(data.active))
+ validate(data.F4)
+ validate(data.F5)
+}
+function selectArchive(data){
+ archive=data
+ state=data[data.active]
+}
+function commit(next){
+ return saveArchive({...archive,[archive.active]:next})
+}
+async function saveArchive(next){
+ checkArchive(next)
  const token=uid()
  await new Promise((resolve,reject)=>{
   const tx=db.transaction('lab','readwrite'), store=tx.objectStore('lab')
@@ -86,7 +105,7 @@ async function commit(next){
   }
  })
  revision=token
- state=next
+ selectArchive(next)
 }
 async function load(){
  db=await openDB()
@@ -97,8 +116,9 @@ async function load(){
   req.onerror=()=>reject(req.error)
  })))
  revision=token
- if(saved){validate(saved);state=saved}
- else await commit(await legacy({records:JSON.parse(localStorage.getItem('coloros17tests')||'{}'),defects:localStorage.labDefects||''}))
+ if(saved?.active){checkArchive(saved);selectArchive(saved)}
+ else if(saved)await saveArchive(migrate(saved))
+ else await saveArchive(migrate(await legacy({records:JSON.parse(localStorage.getItem('coloros17tests')||'{}'),defects:localStorage.labDefects||''})))
  build=state.builds.at(-1)
  paint()
 }
@@ -121,24 +141,31 @@ async function hash(data){
  return Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('')
 }
 async function backup(){
- const data=structuredClone(state)
- for(const r of all(data))r.images=await Promise.all(r.images.map(read))
- download('backup.json',JSON.stringify({schema:2,data,sha256:await hash(data)}),'application/json')
+ const data=structuredClone(archive)
+ for(const phase of [data.F4,data.F5]){
+  for(const r of all(phase))r.images=await Promise.all(r.images.map(read))
+ }
+ download('backup.json',JSON.stringify({schema:3,data,sha256:await hash(data)}),'application/json')
 }
 async function restore(file){
  const raw=JSON.parse(await file.text())
+ const full=raw.schema===3
  let next
  if(raw.schema!==undefined){
-  valid(raw.schema===2&&raw.sha256===await hash(raw.data))
-  next=raw.data
-  for(const r of all(next))r.images=await Promise.all(r.images.map(photo))
+  valid((full||raw.schema===2)&&raw.sha256===await hash(raw.data))
+  next=full?raw.data:{...archive,active:'F4',F4:raw.data}
+  for(const phase of full?[next.F4,next.F5]:[next.F4]){
+   for(const r of all(phase))r.images=await Promise.all(r.images.map(photo))
+  }
  }else{
   valid(Object.keys(raw).length>0&&!Array.isArray(raw)&&(!('records' in raw)||Object.keys(raw).every(k=>['records','defects'].includes(k))))
-  next=await legacy(raw)
+  next={...archive,active:'F4',F4:await legacy(raw)}
  }
- validate(next)
- if(!confirm('Substituir todos os dados locais por '+next.runs.length+' execuções e '+next.issues.length+' versões de defeitos? Exporte antes uma cópia atual.'))return
- await commit(next)
+ checkArchive(next)
+ const details=(full?['F4','F5']:['F4']).map(k=>k+' · '+next[k].runs.length+' execuções e '+next[k].issues.length+' versões de defeitos').join('\n')
+ const prompt=full?'Substituir F4 e F5?':'Backup anterior. Substituir apenas F4 e manter F5?'
+ if(!confirm(prompt+'\n'+details+'\nExporte antes uma cópia atual.'))return
+ await saveArchive(next)
  build=state.builds.at(-1)
  paint('Backup restaurado.')
 }
@@ -154,6 +181,13 @@ function summary(b){
  return {counts,defects,done,percent:Math.round(100*done/tests.length)}
 }
 const line=rows=>rows.map(([label,value])=>label+' '+value).join(' · ')
+function comparison(id,previous){
+ const before=statusOf(id,previous), now=statusOf(id,build)
+ if(now==='Pendente')return 'Ainda sem execução nesta build · antes '+before
+ if(before==='Pendente')return 'Primeira execução entre as duas builds · '+now
+ if(before==='Aprovado'&&now==='Reprovado')return 'Possível regressão a investigar · '+before+' → '+now
+ return 'Resultado alterado · '+before+' → '+now
+}
 function panel(){
  const {counts,defects,done,percent}=summary(build)
  const previous=state.builds[state.builds.indexOf(build)-1]
@@ -167,10 +201,15 @@ function panel(){
  const s=summary(b)
  return `<details><summary>${esc(b)} · ${s.percent}%</summary>${line(s.counts)}<p>${line(s.defects)}</p></details>`
  }).join('')}
- ${previous?`<details><summary>Mudanças desde ${esc(previous)} (${changes.length})</summary>${changes.map(([id,t])=>`<p>${id} ${esc(t)}<br>${statusOf(id,previous)} → ${statusOf(id,build)}</p>`).join('')}</details>`:''}`
+ ${previous?`<details><summary>Mudanças desde ${esc(previous)} (${changes.length})</summary>${changes.map(([id,t])=>`<p>${id} ${esc(t)}<br>${comparison(id,previous)}</p>`).join('')}</details>`:''}`
+}
+const localTime=new Intl.DateTimeFormat('pt-BR',{dateStyle:'short',timeStyle:'medium'})
+function displayDate(value){
+ const date=new Date(value)
+ return /T.*Z$/.test(value)&&Number.isFinite(date.getTime())?localTime.format(date):value
 }
 function describe(r){
- const head=[r.date,r.build,r.id,r.status].join(' · ')
+ const head=[displayDate(r.date),r.build,r.id,r.status].join(' · ')
  const extra=r.title?Object.entries(fields).filter(([k])=>k!=='status').map(([k,v])=>(labels[k]||v)+' — '+r[k]).join('\n')+'\nTeste — '+(r.test||'Sem vínculo'):''
  return [head,extra,r.note,'Imagens anexadas — '+r.images.length].filter(Boolean).join('\n')
 }
@@ -182,13 +221,13 @@ function history(list){
  }).join('')).join('')
 }
 const common=`<label>Observações ou medições<textarea name="note"></textarea></label>
-<label>Evidências · PNG, JPEG, WebP, GIF ou AVIF<input name="images" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,image/avif"></label>`
+<label>Evidências · PNG, JPEG, WebP, GIF ou AVIF<span class="picker">Escolher imagens<input name="images" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,image/avif"><output aria-live="polite">Nenhuma imagem selecionada</output></span></label>`
 function cases(){
  main.innerHTML='<h2>Testes</h2><label>Filtrar por resultado<select id="filter">'+options(['Todos','Pendente',...outcomes])+'</select></label><p><small>Aprove apenas se o critério for atendido. Reprove ao observar uma divergência reproduzível em condições válidas. Sem referência ou limite objetivo, registre as medições e marque Inconclusivo. Documente bloqueios e exceções.</small></p>'
  main.insertAdjacentHTML('beforeend',tests.map(([id,title,steps,expected])=>{
   const status=statusOf(id,build)
   const runs=forBuild(state.runs,build).filter(r=>r.id===id)
-  return `<details data-status="${status}"><summary>${id} · ${esc(title)}<br><small>${status} · ${runs.length} registros</small></summary>
+  return `<details data-status="${status}"><summary>${id} · ${esc(title)}<br><small>${status} · ${runs.length} ${runs.length===1?'registro':'registros'}</small></summary>
   <h3>Procedimento</h3><ol>${steps.split(';').map(x=>'<li>'+esc(x.trim())+'</li>').join('')}</ol>
   <b>Resultado esperado</b><p>${esc(expected)}</p>
   <form data-case="${id}"><label>Resultado<select name="status" required><option value="">Selecione</option>${options(outcomes)}</select></label>
@@ -211,7 +250,7 @@ function issues(){
  (state.legacy?'<article>Registro anterior<pre>'+esc(state.legacy)+'</pre></article>':'')
 }
 function report(){
- const lines=['ColorOS 17 · Test Lab · 0.2.0-rc.1',new Date().toISOString(),'OnePlus 12 CPH2583 · Android 17 · 16 GB + 4 GB · 512 GB · SwiftKey',
+ const lines=['ColorOS 17 · Test Lab · 0.2.0-rc.2',phaseNames[archive.active],displayDate(new Date().toISOString())+' · '+localTime.resolvedOptions().timeZone,'OnePlus 12 CPH2583 · Android 17 · 16 GB + 4 GB · 512 GB · SwiftKey',
  'Conclusão inclui Aprovado, Reprovado e Não aplicável. As imagens estão no backup JSON privado.']
  for(const b of state.builds){
   const s=summary(b)
@@ -220,13 +259,13 @@ function report(){
   lines.push('Defeitos e revisões',...forBuild(state.issues,b).map(describe))
  }
  lines.push('Registro legado',state.legacy,'Limitações e conclusão do homologador', $('#conclusion').value||'Sem conclusão informada.')
- download('relatorio.txt',lines.join('\n'),'text/plain;charset=utf-8')
+ download(archive.active+'-relatorio.txt',lines.join('\n'),'text/plain;charset=utf-8')
 }
 function dataPage(){
- main.innerHTML=`<article><h3>Backup privado</h3><p>Inclui todas as builds, execuções, imagens e defeitos. Guarde o JSON em local seguro. Limpar dados do navegador pode apagar o histórico.</p>
+ main.innerHTML=`<article><h3>Backup privado</h3><p>Inclui F4 e F5 com todas as builds, execuções, imagens e defeitos. Guarde o JSON em local seguro. Limpar dados do navegador pode apagar o histórico.</p>
  <button class="primary" id="backup">Exportar backup JSON</button>
  <label>Restaurar e substituir dados<input id="restore" type="file" accept=".json"></label></article>
- <article><h3>Relatório consolidado</h3><label>Limitações e conclusão (somente nesta exportação)<textarea id="conclusion"></textarea></label>
+ <article><h3>Relatório consolidado</h3><p>Somente ${phaseNames[archive.active]}</p><label>Limitações e conclusão (somente nesta exportação)<textarea id="conclusion"></textarea></label>
  <button class="primary" id="report">Exportar relatório TXT</button></article>`
  $('#backup').onclick=()=>act(backup)
  $('#restore').onchange=e=>{const file=e.target.files[0];e.target.value='';if(file&&leave())act(()=>restore(file))}
@@ -238,6 +277,7 @@ function theme(){
 }
 function paint(msg=''){
  dirty=false
+ $('#phase').value=archive.active
  urls.forEach(url=>URL.revokeObjectURL(url))
  urls=[]
  theme()
@@ -249,6 +289,11 @@ function paint(msg=''){
  window.scrollTo(0,0)
 }
 const leave=()=>!dirty||confirm('Descartar campos ainda não salvos?')
+main.onchange=e=>{
+ if(e.target.name!=='images')return
+ const n=e.target.files.length
+ e.target.nextElementSibling.textContent=n===0?'Nenhuma imagem selecionada':n===1?'1 imagem selecionada':n+' imagens selecionadas'
+}
 main.oninput=e=>{
  const form=e.target.closest('form')
  if(form)form.dataset.edited='true'
@@ -278,7 +323,22 @@ main.onsubmit=e=>{
   paint(record.id+' · Registro salvo.')
  })
 }
-$('#theme').onclick=()=>act(async()=>{await commit({...state,light:!state.light});theme()})
+$('#theme').onclick=()=>act(async()=>{
+ const light=!state.light
+ await saveArchive({...archive,F4:{...archive.F4,light},F5:{...archive.F5,light}})
+ theme()
+})
+$('#phase').onchange=e=>{
+ const active=e.target.value
+ e.target.value=archive.active
+ if(!leave())return
+ act(async()=>{
+  await saveArchive({...archive,active})
+  build=state.builds.at(-1)
+  tab=0
+  paint(phaseNames[active])
+ })
+}
 $('#build').onchange=e=>{
  if(!leave()){e.target.value=build;return}
  build=e.target.value
@@ -292,12 +352,25 @@ $('#add').onclick=()=>act(async()=>{
  build=value
  paint()
 })
-if('serviceWorker' in navigator){
- navigator.serviceWorker.register('./sw.js').then(async reg=>{
-  await navigator.serviceWorker.ready
-  const show=()=>$('#offline').textContent=reg.waiting?'Atualização pronta. Feche todas as abas e reabra.':'Disponível offline'
+async function monitorUpdates(){
+ const reg=await navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'})
+ const banner=$('#update')
+ function show(){
+  banner.hidden=!reg.waiting
+  if(reg.waiting)banner.textContent='Atualização disponível. Salve seus registros, feche todas as abas e janelas do Test Lab e abra novamente.'
+ }
+ function watch(){
+  reg.installing?.addEventListener('statechange',show)
   show()
-  reg.onupdatefound=()=>reg.installing?.addEventListener('statechange',show)
- }).catch(()=>$('#offline').textContent='Modo offline indisponível')
+ }
+ reg.addEventListener('updatefound',watch)
+ watch()
+ document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&navigator.onLine)reg.update().catch(()=>{})
+ })
+ await navigator.serviceWorker.ready
+ $('#offline').textContent='Disponível offline'
+ show()
 }
+monitorUpdates().catch(()=>$('#offline').textContent='Modo offline indisponível')
 act(async()=>{try{await load()}catch(e){note('Banco indisponível. Preserve os dados do navegador.');throw e}})
